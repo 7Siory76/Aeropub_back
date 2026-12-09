@@ -56,10 +56,46 @@ class ZoneController {
     }
   }
 
+  static async createAeroport(req, res) {
+    try {
+      const data = await ZoneService.createAeroport(req.body);
+      return res.status(201).json({ status: 'success', message: 'Aéroport créé avec succès', data });
+    } catch (error) {
+      return sendError(res, error);
+    }
+  }
+
+  static async deleteAeroport(req, res) {
+    try {
+      const data = await ZoneService.deleteAeroport(req.params.id);
+      return res.status(200).json({ status: 'success', message: 'Aéroport supprimé avec succès', data });
+    } catch (error) {
+      return sendError(res, error);
+    }
+  }
+
   static async getAllPerimetres(req, res) {
     try {
       const data = await ZoneService.getAllPerimetres();
       return res.status(200).json({ status: 'success', count: data.length, data });
+    } catch (error) {
+      return sendError(res, error);
+    }
+  }
+
+  static async createPerimetre(req, res) {
+    try {
+      const data = await ZoneService.createPerimetre(req.body);
+      return res.status(201).json({ status: 'success', message: 'Périmètre créé avec succès', data });
+    } catch (error) {
+      return sendError(res, error);
+    }
+  }
+
+  static async deletePerimetre(req, res) {
+    try {
+      const data = await ZoneService.deletePerimetre(req.params.id);
+      return res.status(200).json({ status: 'success', message: 'Périmètre supprimé avec succès', data });
     } catch (error) {
       return sendError(res, error);
     }

@@ -1,6 +1,6 @@
 const db = require('../config/db');
 const JournalNotificationModel = require('./journalNotificationModel');
-
+ 
 class AbonnementModel {
   static async resolveIdTypeStatut(statutOrId) {
     if (!statutOrId) {
@@ -23,7 +23,7 @@ class AbonnementModel {
       return fallback.rows[0]?.id || 3;
     }
   }
-
+ 
   static async cascadeStatutToSupports(referenceAbonnement, statutOrId, idUtilisateur = null) {
     // 1. Récupérer les informations complètes du contrat d'abonnement
     const aboRes = await db.query(
@@ -32,7 +32,7 @@ class AbonnementModel {
     );
     const abo = aboRes.rows[0];
     if (!abo) return;
-
+ 
     let nomStatut = statutOrId;
     if (!nomStatut) {
       const lastStatut = await db.query(`
@@ -47,9 +47,9 @@ class AbonnementModel {
       const resultatStatutType = await db.query('SELECT nom_statut FROM Type_Statut_Abonnement WHERE id = $1', [parseInt(statutOrId, 10)]);
       nomStatut = resultatStatutType.rows[0]?.nom_statut || '';
     }
-
+ 
     const stClean = String(nomStatut).trim().toLowerCase();
-
+ 
     // 2. Déterminer l'état du support correspondant
     let targetEtatNom = 'disponible';
     let targetEtatId = 1;
@@ -67,7 +67,7 @@ class AbonnementModel {
       targetEtatNom = 'disponible';
       targetEtatId = 1;
     }
-
+ 
     // 3. Récupérer tous les supports liés au contrat
     const supportsRows = await db.query(
       'SELECT reference_support FROM Abonnement_Support WHERE id_abonnement = $1',
@@ -75,35 +75,81 @@ class AbonnementModel {
     );
     const supportRefs = supportsRows.rows.map(r => r.reference_support);
     if (supportRefs.length === 0) return;
-
+ 
     // Date et heure de saisie actuelle
     const now = new Date();
     const pad = (n) => String(n).padStart(2, '0');
     const dateSaisieStr = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
-
+ 
+    // Dates du contrat au format 'AAAA-MM-JJ' (heure locale, sans décalage UTC)
+    const toSqlDate = (d) => {
+      if (!d) return null;
+      if (typeof d === 'string') return d.slice(0, 10);
+      const x = new Date(d);
+      return `${x.getFullYear()}-${pad(x.getMonth() + 1)}-${pad(x.getDate())}`;
+    };
+    const aboDebut = toSqlDate(abo.date_debut);
+    const aboFin = toSqlDate(abo.date_echeance);
+ 
     // 4. Mettre à jour l'historique Etat_Support pour chaque support
     for (const supRef of supportRefs) {
-      // Clôturer l'ancien état ouvert/actif s'il y en a un
-      await db.query(`
-        UPDATE Etat_Support 
-        SET date_fin = CURRENT_TIMESTAMP 
-        WHERE reference_support = $1 AND (date_fin IS NULL OR date_fin > CURRENT_TIMESTAMP)
-      `, [supRef]);
-
       // Déterminer les dates exactes selon le type d'état :
       let supDateDebut = abo.date_debut;
       let supDateFin = abo.date_echeance;
-
+ 
       if (targetEtatNom === 'disponible') {
-        // Libéré (contrat expiré, résilié ou archivé) : disponible à partir de maintenant, durée indéterminée
+        // Libération (expiré, résilié, archivé) : on ne clôture QUE l'état en cours
+        // sur la période de CE contrat, pas les états futurs (ex : un renouvellement -R1)
+        await db.query(`
+          UPDATE Etat_Support
+          SET date_fin = CURRENT_TIMESTAMP
+          WHERE reference_support = $1
+            AND date_debut <= CURRENT_TIMESTAMP
+            AND (date_fin IS NULL OR date_fin > CURRENT_TIMESTAMP)
+        `, [supRef]);
+ 
+        // Disponible à partir de maintenant, jusqu'au prochain état déjà planifié (s'il existe)
+        const prochain = await db.query(`
+          SELECT MIN(date_debut) AS prochain_debut
+          FROM Etat_Support
+          WHERE reference_support = $1 AND date_debut > CURRENT_TIMESTAMP
+        `, [supRef]);
+        const prochainDebut = prochain.rows[0]?.prochain_debut;
+ 
         supDateDebut = new Date();
-        supDateFin = null;
+        supDateFin = prochainDebut
+          ? new Date(new Date(prochainDebut).getTime() - 1000) // la seconde avant le prochain état
+          : null;
       } else {
-        // Réservé, Occupé, etc. : date_debut reste STRICTEMENT la date de début contractuelle de l'abonnement
+        // Réservé / Occupé : on ne touche qu'aux états qui CHEVAUCHENT [date_debut, date_echeance]
+        // du contrat. Un état qui se termine avant (ex : l'ancien contrat ABO01) reste intact.
+ 
+        // a) États commencés AVANT le contrat et qui débordent dessus : coupés la veille du début
+        await db.query(`
+          UPDATE Etat_Support
+          SET date_fin = ($2::date - INTERVAL '1 day')
+          WHERE reference_support = $1
+            AND date_debut < $2::date
+            AND (date_fin IS NULL OR date_fin >= $2::date)
+            AND (date_fin IS NULL OR date_fin > CURRENT_TIMESTAMP)
+        `, [supRef, aboDebut]);
+ 
+        // b) États commencés PENDANT la période du contrat (ancien état du même contrat,
+        //    ex : réservé -> occupé, ou "disponible depuis maintenant") : clôturés maintenant
+        await db.query(`
+          UPDATE Etat_Support
+          SET date_fin = GREATEST(date_debut, CURRENT_TIMESTAMP)
+          WHERE reference_support = $1
+            AND date_debut >= $2::date
+            AND date_debut <= $3::date
+            AND (date_fin IS NULL OR date_fin > CURRENT_TIMESTAMP)
+        `, [supRef, aboDebut, aboFin]);
+ 
+        // date_debut reste STRICTEMENT la date de début contractuelle de l'abonnement
         supDateDebut = abo.date_debut;
         supDateFin = abo.date_echeance;
       }
-
+ 
       await db.query(`
         INSERT INTO Etat_Support (reference_support, id_type_etat, date_debut, date_fin, observation)
         VALUES ($1, $2, $3, $4, $5)
@@ -114,7 +160,7 @@ class AbonnementModel {
         supDateFin,
         `[Saisie le ${dateSaisieStr}] Contrat ${referenceAbonnement} : ${targetEtatNom} (Statut: ${nomStatut})`
       ]);
-
+ 
       // Journalisation du changement d'état du support
       await JournalNotificationModel.logAction({
         id_utilisateur: idUtilisateur || abo.id_commercial || null,
@@ -132,12 +178,12 @@ class AbonnementModel {
       });
     }
   }
-
+ 
   static async getAll(filters = {}) {
     const { limit, offset, search, statut, id_commercial, date_debut, date_echeance } = filters;
     const conditions = [];
     const params = [];
-
+ 
     if (search && String(search).trim() !== '') {
       params.push(`%${String(search).trim().toLowerCase()}%`);
       conditions.push(`(
@@ -146,24 +192,24 @@ class AbonnementModel {
         OR LOWER(a.annonceur_campagne) LIKE $${params.length}
       )`);
     }
-
+ 
     if (id_commercial) {
       params.push(parseInt(id_commercial, 10));
       conditions.push(`a.id_commercial = $${params.length}`);
     }
-
+ 
     if (date_debut) {
       params.push(date_debut);
       conditions.push(`a.date_debut >= $${params.length}`);
     }
-
+ 
     if (date_echeance) {
       params.push(date_echeance);
       conditions.push(`a.date_echeance <= $${params.length}`);
     }
-
+ 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-
+ 
     let paginationClause = '';
     if (limit !== undefined && !isNaN(Number(limit))) {
       params.push(parseInt(limit, 10));
@@ -173,7 +219,7 @@ class AbonnementModel {
         paginationClause += ` OFFSET $${params.length}`;
       }
     }
-
+ 
     const query = `
       SELECT 
         a.reference,
@@ -182,7 +228,6 @@ class AbonnementModel {
         a.id_abonnement_precedent,
         a.annonceur_campagne,
         a.tarif,
-        a.devise,
         a.periodicite,
         a.date_debut,
         a.date_echeance,
@@ -240,7 +285,7 @@ class AbonnementModel {
     const { rows } = await db.query(query, params);
     return rows;
   }
-
+ 
   static async getById(reference) {
     const query = `
       SELECT 
@@ -250,7 +295,6 @@ class AbonnementModel {
         a.id_abonnement_precedent,
         a.annonceur_campagne,
         a.tarif,
-        a.devise,
         a.periodicite,
         a.date_debut,
         a.date_echeance,
@@ -306,10 +350,10 @@ class AbonnementModel {
     const { rows } = await db.query(query, [String(reference)]);
     return rows[0];
   }
-
+ 
   static async checkSupportConflict({ supportRef, excludeAboRef, dateDebut, dateFin }) {
     if (!supportRef || !dateDebut || !dateFin) return null;
-
+ 
     const query = `
       SELECT 
         a.reference, 
@@ -339,20 +383,20 @@ class AbonnementModel {
         AND a.date_echeance > $3
       LIMIT 1
     `;
-
+ 
     const resultatConflit = await db.query(query, [
       supportRef,
       excludeAboRef || null,
       dateDebut,
       dateFin
     ]);
-
+ 
     if (resultatConflit.rows.length > 0) {
       return resultatConflit.rows[0];
     }
     return null;
   }
-
+ 
   static async create({
     reference,
     id_client,
@@ -360,7 +404,6 @@ class AbonnementModel {
     id_abonnement_precedent,
     annonceur_campagne,
     tarif,
-    devise,
     periodicite,
     date_debut,
     date_echeance,
@@ -395,7 +438,7 @@ class AbonnementModel {
         throw error;
       }
     }
-
+ 
     let finalRef = reference && String(reference).trim().length > 0 ? String(reference).trim() : null;
     if (!finalRef) {
       const year = new Date().getFullYear();
@@ -418,19 +461,19 @@ class AbonnementModel {
         throw error;
       }
     }
-
+ 
     const finalClient = parseInt(id_client, 10);
     const finalCommercial = id_commercial ? parseInt(id_commercial, 10) : 1;
     let finalTarif = Math.max(0, parseFloat(tarif) || 0);
     const finalDateDebut = date_debut || new Date();
     const finalDateEcheance = date_echeance || date_fin || new Date();
-
+ 
     if (new Date(finalDateEcheance) < new Date(finalDateDebut)) {
       const error = new Error("La date d'échéance doit être postérieure ou égale à la date de début.");
       error.statusCode = 400;
       throw error;
     }
-
+ 
     // Normalisation des supports avec leur prix respectif
     const supportsWithPrice = [];
     if (Array.isArray(supports)) {
@@ -456,7 +499,7 @@ class AbonnementModel {
         supportsWithPrice.push({ reference: refStr, prix_support: null });
       }
     }
-
+ 
     // Calcul du tarif total à partir des prix des supports
     const totalSupportsPrix = supportsWithPrice.reduce((sum, s) => sum + (s.prix_support || 0), 0);
     if (totalSupportsPrix > 0) {
@@ -467,13 +510,13 @@ class AbonnementModel {
         supportsWithPrice[0].prix_support = finalTarif;
       }
     }
-
+ 
     supportsWithPrice.forEach(s => {
       if (s.prix_support === null || isNaN(s.prix_support)) s.prix_support = 0;
     });
-
+ 
     const allSupports = supportsWithPrice.map(s => s.reference);
-
+ 
     for (const supRef of allSupports) {
       const conflict = await this.checkSupportConflict({
         supportRef: supRef,
@@ -491,7 +534,7 @@ class AbonnementModel {
         throw error;
       }
     }
-
+ 
     let finalPeriodicite = periodicite;
     if (!finalPeriodicite || String(finalPeriodicite).trim() === '') {
       const d1 = new Date(finalDateDebut);
@@ -507,18 +550,18 @@ class AbonnementModel {
         finalPeriodicite = 'Annuel';
       }
     }
-
+ 
     const insertAboQuery = `
       INSERT INTO Abonnement (
         reference, id_client, id_commercial, id_abonnement_precedent,
-        annonceur_campagne, tarif, devise, periodicite, date_debut,
+        annonceur_campagne, tarif, periodicite, date_debut,
         date_echeance, reconduction_tacite, preavis_jours,
         motif_non_renouvellement
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
       RETURNING *
     `;
-
+ 
     await db.query(insertAboQuery, [
       finalRef,
       finalClient,
@@ -526,7 +569,6 @@ class AbonnementModel {
       id_abonnement_precedent || null,
       annonceur_campagne || null,
       finalTarif,
-      devise || 'MGA',
       finalPeriodicite,
       finalDateDebut,
       finalDateEcheance,
@@ -534,7 +576,7 @@ class AbonnementModel {
       preavis_jours ? parseInt(preavis_jours, 10) : 30,
       motif_non_renouvellement || null
     ]);
-
+ 
     for (const sup of supportsWithPrice) {
       await db.query(`
         INSERT INTO Abonnement_Support (id_abonnement, reference_support, prix_support)
@@ -543,20 +585,20 @@ class AbonnementModel {
         DO UPDATE SET prix_support = EXCLUDED.prix_support
       `, [finalRef, sup.reference, sup.prix_support]);
     }
-
+ 
     // Si des prix individuels ont été saisis, synchroniser le tarif global avec la somme exacte
     if (totalSupportsPrix > 0) {
       await db.query('UPDATE Abonnement SET tarif = $1 WHERE reference = $2', [totalSupportsPrix, finalRef]);
     }
-
+ 
     const resolvedIdStatut = await this.resolveIdTypeStatut(id_type_statut || statut || 3);
     const statutRes = await db.query('SELECT nom_statut FROM Type_Statut_Abonnement WHERE id = $1', [resolvedIdStatut]);
     const nomStatut = statutRes.rows[0]?.nom_statut || 'Actif';
-
+ 
     const now = new Date();
     const pad = (n) => String(n).padStart(2, '0');
     const dateSaisieStr = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
-
+ 
     await db.query(`
       INSERT INTO Statut_Abonnement (id_abonnement, id_type_statut, date_debut, date_fin, commentaire)
       VALUES ($1, $2, $3, $4, $5)
@@ -567,7 +609,7 @@ class AbonnementModel {
       finalDateEcheance,
       `[Saisie le ${dateSaisieStr}] Création du contrat (${nomStatut})`
     ]);
-
+ 
     await this.cascadeStatutToSupports(finalRef, resolvedIdStatut, finalCommercial);
     await JournalNotificationModel.logAction({
       id_utilisateur: finalCommercial,
@@ -582,17 +624,16 @@ class AbonnementModel {
       },
       message_notification: `Nouveau contrat ${finalRef} créé avec ${allSupports.length} support(s).`
     });
-
+ 
     return this.getById(finalRef);
   }
-
+ 
   static async update(reference, {
     id_client,
     id_commercial,
     id_abonnement_precedent,
     annonceur_campagne,
     tarif,
-    devise,
     periodicite,
     date_debut,
     date_echeance,
@@ -614,7 +655,7 @@ class AbonnementModel {
         throw error;
       }
     }
-
+ 
     if (preavis_jours !== undefined && preavis_jours !== null && preavis_jours !== '') {
       const parsedPreavis = parseInt(preavis_jours, 10);
       if (isNaN(parsedPreavis) || parsedPreavis < 0) {
@@ -623,35 +664,35 @@ class AbonnementModel {
         throw error;
       }
     }
-
+ 
     const currentAbo = await this.getById(reference);
     if (!currentAbo) {
       const error = new Error(`Contrat "${reference}" introuvable.`);
       error.statusCode = 404;
       throw error;
     }
-
+ 
     const targetDateDebut = date_debut || currentAbo.date_debut;
     const targetDateFin = date_echeance || date_fin || currentAbo.date_echeance || currentAbo.date_fin;
-
+ 
     if (new Date(targetDateFin) < new Date(targetDateDebut)) {
       const error = new Error("La date d'échéance doit être postérieure ou égale à la date de début.");
       error.statusCode = 400;
       throw error;
     }
-
+ 
     let calculatedTarif = null;
-
+ 
     if (supports !== undefined && Array.isArray(supports)) {
       const currentStatut = String(currentAbo.statut_abonnement || currentAbo.statut || '').trim().toLowerCase();
       const isLocked = currentStatut.includes('actif') || currentStatut.includes('archiv');
-
+ 
       const currentSupportsRows = await db.query(
         'SELECT reference_support, prix_support FROM Abonnement_Support WHERE id_abonnement = $1',
         [reference]
       );
       const currentSupList = currentSupportsRows.rows.map(r => r.reference_support).sort();
-
+ 
       const supportsWithPrice = supports.map(s => {
         const ref = typeof s === 'string' ? s.trim() : String(s.reference_support || s.reference || '').trim();
         const price = (s && typeof s === 'object' && s.prix_support !== undefined && s.prix_support !== null && s.prix_support !== '')
@@ -659,10 +700,10 @@ class AbonnementModel {
           : 0;
         return { reference: ref, prix_support: price };
       }).filter(s => Boolean(s.reference));
-
+ 
       const newSupList = [...new Set(supportsWithPrice.map(s => s.reference))].sort();
       const hasSupListChanged = JSON.stringify(currentSupList) !== JSON.stringify(newSupList);
-
+ 
       if (hasSupListChanged && isLocked) {
         const error = new Error(
           "Le contrat est déjà actif (ou archivé) : la modification des supports liés requiert une autorisation de l'administrateur."
@@ -670,7 +711,7 @@ class AbonnementModel {
         error.statusCode = 403;
         throw error;
       }
-
+ 
       for (const supRef of newSupList) {
         const conflict = await this.checkSupportConflict({
           supportRef: supRef,
@@ -688,7 +729,7 @@ class AbonnementModel {
           throw error;
         }
       }
-
+ 
       await db.query('DELETE FROM Abonnement_Support WHERE id_abonnement = $1', [reference]);
       for (const sup of supportsWithPrice) {
         await db.query(
@@ -698,7 +739,7 @@ class AbonnementModel {
           [reference, sup.reference, sup.prix_support]
         );
       }
-
+ 
       const sumResult = await db.query(
         'SELECT COALESCE(SUM(prix_support), 0) AS total FROM Abonnement_Support WHERE id_abonnement = $1',
         [reference]
@@ -722,13 +763,13 @@ class AbonnementModel {
           error.statusCode = 409;
           throw error;
         }
-
+ 
         await db.query(`
           INSERT INTO Abonnement_Support (id_abonnement, reference_support)
           VALUES ($1, $2)
           ON CONFLICT DO NOTHING
         `, [reference, supRef]);
-
+ 
         await JournalNotificationModel.logAction({
           id_utilisateur: id_commercial ? parseInt(id_commercial, 10) : null,
           categorie_action: 'ASSOCIATION',
@@ -764,30 +805,28 @@ class AbonnementModel {
         }
       }
     }
-
+ 
     const finalDateEcheance = date_echeance || date_fin;
-
+ 
     await db.query(`
       UPDATE Abonnement
       SET id_client = COALESCE($1, id_client),
           id_commercial = COALESCE($2, id_commercial),
           annonceur_campagne = COALESCE($3, annonceur_campagne),
           tarif = COALESCE($4, tarif),
-          devise = COALESCE($5, devise),
-          periodicite = COALESCE($6, periodicite),
-          date_debut = COALESCE($7, date_debut),
-          date_echeance = COALESCE($8, date_echeance),
-          reconduction_tacite = COALESCE($9, reconduction_tacite),
-          preavis_jours = COALESCE($10, preavis_jours),
-          motif_non_renouvellement = COALESCE($11, motif_non_renouvellement),
-          id_abonnement_precedent = COALESCE($12, id_abonnement_precedent)
-      WHERE reference = $13
+          periodicite = COALESCE($5, periodicite),
+          date_debut = COALESCE($6, date_debut),
+          date_echeance = COALESCE($7, date_echeance),
+          reconduction_tacite = COALESCE($8, reconduction_tacite),
+          preavis_jours = COALESCE($9, preavis_jours),
+          motif_non_renouvellement = COALESCE($10, motif_non_renouvellement),
+          id_abonnement_precedent = COALESCE($11, id_abonnement_precedent)
+      WHERE reference = $12
     `, [
       id_client ? parseInt(id_client, 10) : null,
       id_commercial ? parseInt(id_commercial, 10) : null,
       annonceur_campagne !== undefined ? annonceur_campagne : null,
       calculatedTarif !== null ? calculatedTarif : (tarif !== undefined ? parseFloat(tarif) : null),
-      devise || null,
       periodicite || null,
       date_debut || null,
       finalDateEcheance || null,
@@ -797,7 +836,7 @@ class AbonnementModel {
       id_abonnement_precedent !== undefined ? id_abonnement_precedent : null,
       reference
     ]);
-
+ 
     // Mettre à jour le statut si spécifié
     const newStatut = id_type_statut || statut;
     if (newStatut) {
@@ -805,13 +844,13 @@ class AbonnementModel {
       const statutRes = await db.query('SELECT nom_statut FROM Type_Statut_Abonnement WHERE id = $1', [resolvedIdStatut]);
       const nomStatut = statutRes.rows[0]?.nom_statut || 'Actif';
       const cleanNomStatut = String(nomStatut).trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-
+ 
       // Si on active ou réactive le contrat, vérifier qu'aucun support n'est déjà réservé par un autre contrat
       const isActivating = !cleanNomStatut.includes('resili') &&
         !cleanNomStatut.includes('archiv') &&
         !cleanNomStatut.includes('annul') &&
         !cleanNomStatut.includes('expir');
-
+ 
       if (isActivating) {
         const currentSups = await db.query(
           'SELECT reference_support FROM Abonnement_Support WHERE id_abonnement = $1',
@@ -836,18 +875,18 @@ class AbonnementModel {
           }
         }
       }
-
+ 
       const now = new Date();
       const pad = (n) => String(n).padStart(2, '0');
       const dateSaisieStr = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
-
+ 
       // Clôturer le statut précédent en cours
       await db.query(`
         UPDATE Statut_Abonnement 
         SET date_fin = CURRENT_TIMESTAMP 
         WHERE id_abonnement = $1 AND (date_fin IS NULL OR date_fin > CURRENT_TIMESTAMP)
       `, [reference]);
-
+ 
       await db.query(`
         INSERT INTO Statut_Abonnement (id_abonnement, id_type_statut, date_debut, date_fin, commentaire)
         VALUES ($1, $2, $3, $4, $5)
@@ -858,7 +897,7 @@ class AbonnementModel {
         targetDateFin,   // Reste STRICTEMENT la date d'échéance contractuelle
         `[Saisie le ${dateSaisieStr}] Changement de statut vers ${nomStatut}`
       ]);
-
+ 
       await this.cascadeStatutToSupports(reference, resolvedIdStatut, id_commercial);
     } else if (date_debut || date_echeance || date_fin || (supports !== undefined && Array.isArray(supports)) || reference_support || reference_emplacement) {
       // Si les dates changent sans changement de statut, synchroniser les dates du dernier statut actif
@@ -876,7 +915,7 @@ class AbonnementModel {
       }
       await this.cascadeStatutToSupports(reference, null, id_commercial);
     }
-
+ 
     // Journalisation de la mise à jour
     await JournalNotificationModel.logAction({
       id_utilisateur: id_commercial ? parseInt(id_commercial, 10) : null,
@@ -892,10 +931,10 @@ class AbonnementModel {
         ? `Contrat ${reference} : passage au statut "${newStatut}".`
         : `Mise à jour des informations du contrat ${reference}.`
     });
-
+ 
     return this.getById(reference);
   }
-
+ 
   static async delete(reference) {
     const current = await this.getById(reference);
     if (!current) {
@@ -903,26 +942,26 @@ class AbonnementModel {
       error.statusCode = 404;
       throw error;
     }
-
+ 
     // Récupérer et libérer tous les supports liés
     const supportsRows = await db.query(
       'SELECT reference_support FROM Abonnement_Support WHERE id_abonnement = $1',
       [reference]
     );
     const supportRefs = supportsRows.rows.map(r => r.reference_support);
-
+ 
     for (const supRef of supportRefs) {
       await db.query(`
         UPDATE Etat_Support 
         SET date_fin = CURRENT_TIMESTAMP 
         WHERE reference_support = $1 AND (date_fin IS NULL OR date_fin > CURRENT_TIMESTAMP)
       `, [supRef]);
-
+ 
       await db.query(`
         INSERT INTO Etat_Support (reference_support, id_type_etat, date_debut, date_fin, observation)
         VALUES ($1, 1, CURRENT_TIMESTAMP, NULL, $2)
       `, [supRef, `Contrat ${reference} supprimé : support libéré (disponible)`]);
-
+ 
       await JournalNotificationModel.logAction({
         categorie_action: 'STATUT',
         entite_concernee: 'SUPPORT',
@@ -935,13 +974,13 @@ class AbonnementModel {
         message_notification: `Support "${supRef}" libéré (disponible) suite à la suppression du contrat ${reference}.`
       });
     }
-
+ 
     await db.query('DELETE FROM Statut_Abonnement WHERE id_abonnement = $1', [reference]);
     await db.query('DELETE FROM Abonnement_Support WHERE id_abonnement = $1', [reference]);
     await db.query('DELETE FROM Action_Commerciale WHERE id_abonnement = $1', [reference]);
     await db.query('DELETE FROM Document_Lie WHERE id_abonnement = $1', [reference]);
     const { rows } = await db.query('DELETE FROM Abonnement WHERE reference = $1 RETURNING *', [reference]);
-
+ 
     await JournalNotificationModel.logAction({
       categorie_action: 'SUPPRESSION',
       entite_concernee: 'ABONNEMENT',
@@ -949,10 +988,10 @@ class AbonnementModel {
       valeur_apres: current,
       message_notification: `Suppression du contrat ${reference}.`
     });
-
+ 
     return rows[0];
   }
-
+ 
   static async getSupportsByAbonnement(reference) {
     const query = `
       SELECT 
@@ -975,7 +1014,7 @@ class AbonnementModel {
     const { rows } = await db.query(query, [reference]);
     return rows;
   }
-
+ 
   static async getHistoriqueStatuts(reference) {
     const query = `
       SELECT 
@@ -998,5 +1037,6 @@ class AbonnementModel {
     return rows;
   }
 }
-
+ 
 module.exports = AbonnementModel;
+ 

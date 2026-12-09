@@ -33,8 +33,24 @@ class ZoneService {
     return ZoneModel.getAllAeroports();
   }
 
+  static async createAeroport(data) {
+    return ZoneModel.createAeroport(data);
+  }
+
+  static async deleteAeroport(id) {
+    return ZoneModel.deleteAeroport(id);
+  }
+
   static async getAllPerimetres() {
     return ZoneModel.getAllPerimetres();
+  }
+
+  static async createPerimetre(data) {
+    return ZoneModel.createPerimetre(data);
+  }
+
+  static async deletePerimetre(id) {
+    return ZoneModel.deletePerimetre(id);
   }
 }
 

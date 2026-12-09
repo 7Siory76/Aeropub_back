@@ -53,8 +53,7 @@ class ActionCommercialeModel {
         c.raison_sociale AS nom_client,
         a.annonceur_campagne,
         a.date_echeance,
-        a.tarif,
-        a.devise
+        a.tarif
       FROM Action_Commerciale ac
       LEFT JOIN Utilisateur u ON ac.id_utilisateur = u.id
       LEFT JOIN Client c ON ac.id_client = c.id

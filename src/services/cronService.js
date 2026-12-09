@@ -176,7 +176,6 @@ async function renouvelerContratTacitement(abo) {
       id_abonnement_precedent: abo.reference,
       annonceur_campagne: abo.annonceur_campagne || null,
       tarif: abo.tarif,
-      devise: abo.devise || 'MGA',
       periodicite: abo.periodicite || 'Annuel',
       date_debut: newDateDebut,
       date_echeance: newDateEcheance,
@@ -289,7 +288,6 @@ async function verifierEtExpirerAbonnements() {
             a.preavis_jours,
             a.periodicite,
             a.tarif,
-            a.devise,
             a.annonceur_campagne,
             cl.raison_sociale AS nom_client,
             st.statut AS dernier_statut

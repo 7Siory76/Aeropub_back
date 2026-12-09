@@ -41,6 +41,11 @@ async function initDatabase() {
             ALTER TABLE Abonnement_Support ADD COLUMN prix_support NUMERIC(15, 2) DEFAULT 0;
           END IF;
         END IF;
+
+        -- Suppression de la colonne devise dans Abonnement si elle existe encore
+        IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'abonnement' AND column_name = 'devise') THEN
+          ALTER TABLE Abonnement DROP COLUMN IF EXISTS devise;
+        END IF;
       EXCEPTION
         WHEN others THEN NULL;
       END $$;
@@ -154,7 +159,6 @@ async function initDatabase() {
         id_abonnement_precedent VARCHAR(50) REFERENCES Abonnement(reference),
         annonceur_campagne VARCHAR(150),
         tarif NUMERIC(15, 2) NOT NULL CHECK (tarif >= 0),
-        devise VARCHAR(10) DEFAULT 'MGA',
         periodicite VARCHAR(50), 
         date_debut TIMESTAMP NOT NULL,
         date_echeance TIMESTAMP NOT NULL,
@@ -441,6 +445,7 @@ async function initDatabase() {
 
   try {
     await db.query('ALTER TABLE Abonnement DROP COLUMN IF EXISTS probabilite_renouvellement;');
+    await db.query('ALTER TABLE Abonnement DROP COLUMN IF EXISTS devise;');
   } catch {
     // Ignorer si l'utilisateur DB n'est pas propriétaire de la table
   }
